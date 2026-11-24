@@ -1,14 +1,15 @@
-# Source-aware whole-function recovery
+# Smart retry and HostedSkill binding
 
-Two ordinary queue Functions share [src/function_app.py](src/function_app.py),
-both using `AzureWebJobsStorage`:
+Three ordinary queue Functions share [src/function_app.py](src/function_app.py),
+all using `AzureWebJobsStorage`:
 
 | Handler | Queue | Decorator | Behavior |
 | --- | --- | --- | --- |
 | `process_work_item` | `recovery-work-items` | `@app.smart_retry(max_retries=3)` | Logs a computed sum; after failure, allows up to three whole-handler correction attempts in the same invocation |
-| `process_work_item2` | `bad-package` | `@app.smart_retry(audit_only=True)` | Deliberately imports missing `verybadpackage` inside the handler; logs advice after failure without replay |
+| `module_not_found` | `bad-package` | `@app.smart_retry(audit_only=True)` | Deliberately imports missing `queueprocessingpackage` inside the handler; logs advice after failure without replay |
+| `triage_support_ticket` | `support-tickets` | `@app.hosted_skill(...)` | Explicitly classifies uncategorized tickets and logs an application-controlled routing decision |
 
-Both use the bundled Smart Retry Advisor: no custom advisor file or `agent_name`
+The two recovery handlers use the bundled Smart Retry Advisor: no custom advisor file or `agent_name`
 is required. Each decorator sits immediately above its `async def` handler and
 below the unchanged SDK queue binding. The only handler argument is `message`;
 indexing selects it from trigger metadata. No skill is injected and neither
@@ -79,7 +80,7 @@ to `recovery-work-items-poison`; each failed delivery may incur model usage.
 
 In Storage Explorer, create `bad-package` if absent and send a synthetic body
 such as `{"check":"missing-import"}`, Base64-encoded once as above. The shipped
-`process_work_item2` handler imports `verybadpackage` before its success log.
+`module_not_found` handler imports `queueprocessingpackage` before its success log.
 Leave this deliberately missing dependency uninstalled for the example; the
 expected failure is `ModuleNotFoundError`, not a malformed-body error.
 
@@ -112,9 +113,58 @@ not appended. Runtime recovery/audit policy still controls tools, budgets and
 failure behavior. In particular, custom guidance cannot enable retries in
 audit mode. Invalid or unknown names fail rather than silently using the default.
 
+## Support-ticket triage with a HostedSkill binding
+
+Unlike smart retry, triage is planned AI work on the normal processing path,
+not recovery after an exception. The handler validates the ticket, skips the
+model when a valid category is provided, otherwise explicitly calls
+`skill.run()`, and logs the routing decision. It does not send notifications,
+create tickets, or write to another queue.
+
+[src/support_ticket.py](src/support_ticket.py) owns deterministic validation,
+prompt preparation, response parsing, and routing. The endpoint-less
+[src/ticket-triage.agent.md](src/ticket-triage.agent.md) supplies classification
+instructions and a `response_schema`. Its filename-derived slug is
+`ticket_triage`; it uses the existing provider/model settings and has no tools,
+MCP servers, or reusable skills enabled. The injected `HostedSkill` parameter
+is hidden from Functions binding discovery. No model is invoked just by injection.
+
+Create `support-tickets` in Storage Explorer and send these synthetic JSON
+bodies, Base64-encoded once, as in the queue examples above:
+
+| Scenario | Message body | Expected result |
+| --- | --- | --- |
+| Explicit category | `{"ticket_id":"T-100","description":"Please review this invoice.","category":"billing"}` | `team=billing-support`, `source=provided`; no model call |
+| Needs interpretation | `{"ticket_id":"T-101","description":"Since yesterday's release, every export times out. Finance cannot finish month-end reporting."}` | Model typically proposes `reporting`; code maps it to `reporting-support`, `source=skill` |
+| Ambiguous | `{"ticket_id":"T-102","description":"Something is broken. Please help."}` | Skill is instructed to request review; code routes `other` or `needs_review=true` to `manual-review` |
+| Invalid category | `{"ticket_id":"T-103","description":"Example issue.","category":"admin"}` | Validation fails before any model call; no routing decision is logged |
+
+Look for `Support ticket triaged:` followed by JSON with `ticket_id`, `category`,
+`team`, `summary`, `needs_review`, and `source`. Valid categories are `billing`,
+`access`, `reporting`, and `other`; application code maps these to
+`billing-support`, `identity-support`, `reporting-support`, and `manual-review`.
+Any `needs_review=true` decision goes to `manual-review`, regardless of category.
+The model never chooses an arbitrary team. Explicit categories are trusted
+producer input, not model-verified classifications.
+
+Tickets require a nonblank string ID (at most 64 characters) and description
+(at most 4,000 characters). The UTF-8 body is limited to 16 KiB; duplicate keys,
+extra properties, and invalid field types are rejected. An omitted or null
+category requests AI classification. Only the description is put in the prompt;
+the ID stays in application code. Each AI call starts a fresh conversation.
+
+Model output is schema-validated and then revalidated by the helper. Schema
+validation does not guarantee a correct category or summary, and ambiguity
+detection remains model-dependent. Invalid output, provider errors, and invalid
+inputs fail the invocation without a routing-success log. This handler has no
+smart-retry decorator: normal host redelivery/poison handling applies and may
+repeat model calls and logs. A manual-review decision is a successful, log-only
+outcome, not a persisted review task. Use synthetic data: prompts/history and
+the logged summary can contain ticket text; instructions are not redaction.
+
 ## Limits and cleanup
 
-Use replay-safe handlers only: no HTTP bodies, streaming, output bindings or
+For smart retry, use replay-safe handlers only: no HTTP bodies, streaming, output bindings or
 non-idempotent side effects. **Use reviewed source and synthetic non-sensitive
 inputs:** queue text is shared with the model and cannot be reliably field-redacted;
 source may contain secrets. Source/tool results can persist in harness history.
@@ -122,7 +172,8 @@ Cancellation still propagates; cleanup is bounded and cooperative. See the
 [recovery guide](../../docs/front-matter-spec.md#opt-in-handler-recovery) for limits.
 
 Stop Core Tools with Ctrl+C. In Storage Explorer, inspect `recovery-work-items`,
-`recovery-work-items-poison`, `bad-package` and `bad-package-poison`;
+`recovery-work-items-poison`, `bad-package`, `bad-package-poison`,
+`support-tickets`, and `support-tickets-poison`;
 delete **only messages created for this sample
 run**. Poison copies may have different IDs; verify synthetic body and timing,
 and leave messages untouched if ownership is uncertain. Do not clear or delete

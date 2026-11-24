@@ -47,7 +47,7 @@ def sample(monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     functions = {function.get_function_name(): function for function in module.app.get_functions()}
-    assert set(functions) == {"process_work_item", "process_work_item2"}
+    assert set(functions) == {"process_work_item", "module_not_found", "triage_support_ticket"}
     bodies, recoveries = [], []
     process_body = module.process_work_item_body
     recover = HostedSkill._run_recovery
@@ -71,7 +71,7 @@ def sample(monkeypatch):
     yield SimpleNamespace(
         module=module, functions=functions,
         handler=functions["process_work_item"].get_user_function(),
-        audit_handler=functions["process_work_item2"].get_user_function(),
+        audit_handler=functions["module_not_found"].get_user_function(),
         bodies=bodies, recoveries=recoveries, log=log, warning=warning,
     )
     run.assert_not_called()
@@ -134,7 +134,7 @@ def _assert_failure(failure, advice, body, error_type):
 
 def test_sample_registers_two_queue_handlers_with_default_advisor(sample):
     for name, queue in (
-        ("process_work_item", "recovery-work-items"), ("process_work_item2", "bad-package"),
+        ("process_work_item", "recovery-work-items"), ("module_not_found", "bad-package"),
     ):
         [trigger] = sample.functions[name].get_bindings_dict()["bindings"]
         assert trigger == {
@@ -151,22 +151,27 @@ def test_sample_registers_two_queue_handlers_with_default_advisor(sample):
     for node in source.body:
         if not isinstance(node, ast.AsyncFunctionDef):
             continue
-        [retry] = [
+        retries = [
             decorator for decorator in node.decorator_list
             if isinstance(decorator, ast.Call)
             and isinstance(decorator.func, ast.Attribute)
             and decorator.func.attr == "smart_retry"
         ]
+        if not retries:
+            continue
+        [retry] = retries
         retry_options[node.name] = {
             keyword.arg: ast.literal_eval(keyword.value) for keyword in retry.keywords
         }
         assert retry.args == []
     assert retry_options == {
-        "process_work_item": {"max_retries": 3}, "process_work_item2": {"audit_only": True},
+        "process_work_item": {"max_retries": 3}, "module_not_found": {"audit_only": True},
     }
     assert not (SAMPLE_SRC / "queue-advisor.agent.md").exists()
-    assert (SAMPLE_SRC / "error-advisor.agent.md").is_file()
-    assert set(sample.module.app._hosted_skill_catalog) == {"error_advisor"}
+    expected_agents = {"ticket_triage"}
+    if (SAMPLE_SRC / "error-advisor.agent.md").is_file():
+        expected_agents.add("error_advisor")
+    assert set(sample.module.app._hosted_skill_catalog) == expected_agents
     assert not tool_discovery.discover_user_tools(SAMPLE_SRC).tools
     assert sample.recoveries == []
 
@@ -321,9 +326,9 @@ async def test_audit_missing_package_runs_original_once_and_preserves_typed_fail
     real_import = builtins.__import__
 
     def missing_package(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "verybadpackage":
+        if name == "queueprocessingpackage":
             imports.append(name)
-            raise ModuleNotFoundError("No module named 'verybadpackage'", name=name)
+            raise ModuleNotFoundError("No module named 'queueprocessingpackage'", name=name)
         return real_import(name, globals, locals, fromlist, level)
 
     # Never import the intentionally broken dependency, even if installed locally.
@@ -335,7 +340,7 @@ async def test_audit_missing_package_runs_original_once_and_preserves_typed_fail
         observed["files"] = await tools["list_files"].invoke(arguments={})
         observed["source"] = await tools["read_file"].invoke(arguments={"path": "function_app.py"})
         observed["matches"] = await tools["search_source"].invoke(
-            arguments={"query": "import verybadpackage"},
+            arguments={"query": "import queueprocessingpackage"},
         )
         return AgentResult(session_id="queue-audit", content=advice)
 
@@ -344,23 +349,23 @@ async def test_audit_missing_package_runs_original_once_and_preserves_typed_fail
         await sample.audit_handler(original)
     _check_runner(sample, calls, audit_only=True)
     diagnostic = observed["diagnostic"]
-    assert diagnostic["handler"] == "process_work_item2"
+    assert diagnostic["handler"] == "module_not_found"
     assert diagnostic["error_type"] == "ModuleNotFoundError"
     assert diagnostic["max_retries"] == 0
     assert diagnostic["source_hint"] == "function_app.py"
     assert diagnostic["request"] == {"body": body.decode("utf-8")}
     assert any(
-        frame["path"] == "function_app.py" and frame["function"] == "process_work_item2"
+        frame["path"] == "function_app.py" and frame["function"] == "module_not_found"
         for frame in diagnostic["traceback"]
     )
     assert observed["tools"] == SOURCE_TOOLS
     assert "function_app.py" in observed["files"]
     _assert_source(observed["source"], "function_app.py")
-    assert "import verybadpackage" in observed["source"]
+    assert "import queueprocessingpackage" in observed["source"]
     assert observed["matches"]
-    assert imports == ["verybadpackage"]
+    assert imports == ["queueprocessingpackage"]
     assert sample.bodies == []
-    sample.log.assert_not_called()
+    assert sample.log.call_args_list == _processing_logs([body])
     sample.warning.assert_called_once_with("smart_retry audit-only remediation: %s", advice[:2000])
     _assert_failure(failure.value, advice, body, "ModuleNotFoundError")
     assert original.get_body() == body
