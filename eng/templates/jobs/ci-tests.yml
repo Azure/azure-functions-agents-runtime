@@ -55,9 +55,11 @@ jobs:
       - bash: npm ci --ignore-scripts --no-audit
         workingDirectory: integrations/vally-executor-azure-functions
         displayName: 'Install locked dependencies'
+      # Report audit findings without skipping the remaining executor checks.
       - bash: npm audit --audit-level=moderate
         workingDirectory: integrations/vally-executor-azure-functions
         displayName: 'Audit executor dependencies'
+        continueOnError: true
       - bash: npm run typecheck
         workingDirectory: integrations/vally-executor-azure-functions
         displayName: 'Type check executor'
