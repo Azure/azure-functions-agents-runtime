@@ -510,6 +510,42 @@ def _install_test_tracer(monkeypatch):  # type: ignore[no-untyped-def]
     return provider, exporter
 
 
+def test_azure_monitor_gen_ai_processor_ends_runtime_agent_span(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from azure.monitor.opentelemetry.exporter._gen_ai._processor import (
+        _GenAIMainAgentSpanProcessor,
+    )
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    # Match the distro's order: attribution runs before export, after the SDK freezes attributes.
+    provider.add_span_processor(_GenAIMainAgentSpanProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(obs, "_enabled", True)
+    monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("observability.tests"))
+
+    try:
+        with obs.start_span(
+            obs.agent_run_span_name(agent_name="billing"),
+            attributes={
+                obs.ATTR_GEN_AI_OPERATION_NAME: obs.GenAiOperationName.INVOKE_AGENT,
+                obs.ATTR_GEN_AI_AGENT_NAME: "billing",
+                obs.ATTR_GEN_AI_AGENT_ID: "agent-123",
+                obs.ATTR_GEN_AI_CONVERSATION_ID: "session-123",
+            },
+        ):
+            pass
+
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes["microsoft.gen_ai.main_agent.name"] == "billing"
+        assert span.attributes["microsoft.gen_ai.main_agent.id"] == "agent-123"
+        assert span.attributes["microsoft.gen_ai.main_agent.conversation_id"] == "session-123"
+    finally:
+        provider.shutdown()
+
+
 def test_capture_current_context_requires_valid_active_span(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     provider, _exporter = _install_test_tracer(monkeypatch)
     assert obs.capture_current_context() is None
