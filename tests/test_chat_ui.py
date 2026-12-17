@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import textwrap
@@ -36,6 +37,215 @@ def _run_node(harness: str) -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def _settings_harness() -> str:
+    script = _script_text()
+    settings = script[script.index("function showSettings("):
+                      script.index("function getMessageFromBody(")]
+    auth = script[script.index("function buildAuthQuery("):
+                  script.index("function workflowsAreSupported(")]
+    probe = script[script.index("async function probeWorkflowsCapability("):
+                   script.index('\n\t\tdocument.addEventListener("visibilitychange"')]
+    return textwrap.dedent(
+        """
+        import assert from "node:assert/strict";
+        const STORAGE_KEYS = { baseUrl: "baseUrl", key: "key" };
+        const stored = new Map([
+          ["baseUrl", "https://original.test/app"],
+          ["key", "saved-secret"],
+        ]);
+        const localStorage = {
+          getItem: key => stored.get(key) ?? null,
+          setItem: (key, value) => stored.set(key, value),
+          removeItem: key => stored.delete(key),
+        };
+        const state = { baseUrl: "", key: "", sessionId: null };
+        const location = { hash: "", pathname: "/agents/main/", search: "" };
+        const window = { location };
+        const history = { replaceState() { location.hash = ""; } };
+        const defaultBaseUrl = "https://ui.test";
+        const baseUrlInputEl = { value: "", focus() {} };
+        const keyInputEl = { value: "", focus() {} };
+        const sessionIdInputEl = { value: "" };
+        const cancelSettingsBtnEl = { style: {} };
+        const settingsBackdropEl = { classList: { add() {}, remove() {} } };
+        const promptInputEl = { focus() {} };
+        let settingsSessionIdPrefill = "";
+        let settingsKeyBaseUrl = "";
+        let sessionWasFromServer = false;
+        let sessionIdIsExplicit = false;
+        let restoredSessionIdCandidate = null;
+        let workflowsCapability = "unknown";
+        let workflowProbeInFlight = false;
+        let restoredGreetingContent = null;
+        const requests = [];
+        globalThis.fetch = async url => {
+          requests.push(url);
+          return { ok: false, status: 401 };
+        };
+        function getApiBasePath() { return "/agents/main"; }
+        function renderRecentSessions() {}
+        function clearSessionIdError() {}
+        function updateSessionBar() {}
+        function setStatus() {}
+        function invalidateHistoryReplay() {}
+        function resetWorkflowStateForSessionChange() {}
+        function migrateRecentSessions() {}
+        function loadRestoredSessionCandidate() {}
+        __AUTH__
+        __SETTINGS__
+        __PROBE__
+        """
+    ).replace("__AUTH__", auth).replace("__SETTINGS__", settings).replace("__PROBE__", probe)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+@pytest.mark.parametrize(
+    ("fragment", "expected_key"),
+    [
+        ("baseUrl=https://replacement.test", ""),
+        ("baseUrl=https://replacement.test&key=", ""),
+        ("baseUrl=https://original.test/other", ""),
+        ("baseUrl=http://original.test/app", ""),
+        ("baseUrl=https://original.test:444/app", ""),
+        ("baseUrl=http://localhost:7071", ""),
+        ("baseUrl=https://replacement.test&key=new-secret", "new-secret"),
+        ("baseUrl=https://original.test/app", "saved-secret"),
+        ("baseUrl=https://ORIGINAL.test:443/app///", "saved-secret"),
+        ("baseUrl=https://original.test/app&key=", ""),
+        ("key=", ""),
+        ("key=new-secret", "new-secret"),
+    ],
+)
+def test_hash_settings_do_not_reuse_another_endpoints_key(
+    fragment: str, expected_key: str
+) -> None:
+    harness = _settings_harness() + textwrap.dedent(
+        """
+        loadSettings();
+        location.hash = "#" + __FRAGMENT__;
+        assert.equal(loadSettingsFromHash(), true);
+        assert.equal(state.key, __EXPECTED_KEY__);
+        assert.equal(localStorage.getItem(STORAGE_KEYS.key) || "", __EXPECTED_KEY__);
+        assert.equal(location.hash, "");
+        await probeWorkflowsCapability();
+        assert.equal(requests.length, 1);
+        assert.equal(new URL(requests[0]).searchParams.get("code") || "", __EXPECTED_KEY__);
+        state.key = "";
+        loadSettings();
+        assert.equal(state.key, __EXPECTED_KEY__);
+        """
+    ).replace("__FRAGMENT__", json.dumps(fragment)).replace(
+        "__EXPECTED_KEY__", json.dumps(expected_key)
+    )
+    _run_node(harness)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_settings_require_key_entry_after_an_endpoint_change() -> None:
+    _run_node(_settings_harness() + textwrap.dedent(
+        """
+        loadSettings();
+        showSettings();
+        assert.equal(keyInputEl.value, "saved-secret");
+        baseUrlInputEl.value = "https://replacement.test";
+        assert.equal(saveSettings(), false);
+        assert.equal(keyInputEl.value, "");
+        assert.equal(state.baseUrl, "https://original.test/app");
+        assert.equal(state.key, "saved-secret");
+        assert.equal(requests.length, 0);
+
+        keyInputEl.value = "replacement-secret";
+        assert.equal(saveSettings(), true);
+        assert.equal(state.key, "replacement-secret");
+        assert.equal(localStorage.getItem(STORAGE_KEYS.key), "replacement-secret");
+        assert.equal(new URL(requests[0]).searchParams.get("code"), "replacement-secret");
+
+        showSettings();
+        baseUrlInputEl.value = "https://REPLACEMENT.test:443///";
+        assert.equal(saveSettings(), true);
+        assert.equal(state.key, "replacement-secret");
+        """
+    ))
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+@pytest.mark.parametrize("key_parameter", ["", "&key="])
+def test_startup_waits_for_a_key_after_an_endpoint_change(key_parameter: str) -> None:
+    script = _script_text()
+    startup = script[script.rindex("\n\t\tloadSettings();"):]
+    _run_node(_settings_harness() + textwrap.dedent(
+        """
+        location.hash = "#baseUrl=https://replacement.test" + __KEY_PARAMETER__;
+        __STARTUP__
+        assert.equal(state.baseUrl, "https://replacement.test");
+        assert.equal(state.key, "");
+        assert.equal(requests.length, 0);
+        assert.equal(keyInputEl.value, "");
+        loadSettings();
+        assert.equal(state.key, "");
+        """
+    ).replace("__KEY_PARAMETER__", json.dumps(key_parameter)).replace("__STARTUP__", startup))
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+@pytest.mark.parametrize("replacement_key", ["", "replacement-secret"])
+def test_all_chat_requests_use_only_the_new_endpoints_key(replacement_key: str) -> None:
+    script = _script_text()
+    history = _history_replay_functions(script)
+    history = history[history.index("const HISTORY_UNAVAILABLE_NOTICE"):]
+    identity = script[script.index("function workflowIdentityIsCurrent("):
+                      script.index("function resetWorkflowStateForSessionChange(")]
+    poll = script[script.index("async function pollWorkflowsOnce("):
+                  script.index("function startWorkflowPolling(")]
+    send = script[script.index("function getMessageFromBody("):
+                  script.index('composerEl.addEventListener("submit"')]
+    _run_node(_settings_harness() + textwrap.dedent(
+        """
+        const document = { visibilityState: "visible" };
+        let workflowEpoch = 0;
+        let workflowPollInFlight = false;
+        let workflowPollFailureCount = 0;
+        const WORKFLOW_POLL_FAILURE_WARN_AT = 3;
+        let historyReplayGeneration = 0;
+        let historyReplayInFlight = false;
+        function isValidSessionId() { return true; }
+        function hideDetails() {}
+        function stopWorkflowPolling() {}
+        function startWorkflowPolling() {}
+        __IDENTITY__
+        __POLL__
+        __HISTORY__
+        __SEND__
+
+        globalThis.fetch = async url => {
+          requests.push(url);
+          return { ok: false, status: 401, text: async () => "" };
+        };
+        loadSettings();
+        location.hash = "#baseUrl=https://replacement.test&key=" + __KEY__;
+        loadSettingsFromHash();
+        await probeWorkflowsCapability();
+        state.sessionId = "session-a";
+        workflowsCapability = "supported";
+        await pollWorkflowsOnce();
+        await loadSessionHistory("session-a", { announce: false });
+        await assert.rejects(sendMessage("hello"), /HTTP 401/);
+        assert.equal(requests.length, 4);
+        assert.deepEqual(requests.map(url => new URL(url).pathname), [
+          "/agents/main/workflows", "/agents/main/workflows",
+          "/agents/main/history", "/agents/main/chatstream",
+        ]);
+        for (const url of requests) {
+          assert.equal(new URL(url).origin, "https://replacement.test");
+          assert.equal(new URL(url).searchParams.get("code") || "", __KEY__);
+          assert.ok(!url.includes("saved-secret"));
+        }
+        """
+    ).replace("__IDENTITY__", identity).replace("__POLL__", poll).replace(
+        "__HISTORY__", history
+    ).replace("__SEND__", send).replace("__KEY__", json.dumps(replacement_key)))
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

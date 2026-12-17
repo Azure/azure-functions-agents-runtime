@@ -887,6 +887,7 @@
 		// The session id prefilled into Settings the last time it opened,
 		// used on save to tell an untouched field from a real resume.
 		let settingsSessionIdPrefill = "";
+		let settingsKeyBaseUrl = "";
 		let restoredGreetingContent = null;
 		// The most recent user message text, captured on submit so the
 		// server-assigned `session` SSE event can title a fresh id after
@@ -2352,6 +2353,7 @@
 		function showSettings(force = false) {
 			baseUrlInputEl.value = state.baseUrl || defaultBaseUrl;
 			keyInputEl.value = state.key || "";
+			settingsKeyBaseUrl = normalizeBaseUrl(baseUrlInputEl.value);
 			settingsSessionIdPrefill = state.sessionId || "";
 			if (sessionIdInputEl) sessionIdInputEl.value = settingsSessionIdPrefill;
 			clearSessionIdError();
@@ -2365,8 +2367,21 @@
 			settingsBackdropEl.classList.remove("open");
 		}
 
+		function normalizeBaseUrl(value) {
+			const trimmed = value.trim().replace(/\/+$/, "");
+			if (!URL.canParse(trimmed)) return trimmed;
+			return new URL(trimmed).href.replace(/\/+$/, "");
+		}
+
+		function clearKeyForChangedBaseUrl() {
+			const nextBaseUrl = normalizeBaseUrl(baseUrlInputEl.value);
+			if (nextBaseUrl === settingsKeyBaseUrl) return;
+			keyInputEl.value = "";
+			settingsKeyBaseUrl = nextBaseUrl;
+		}
+
 		function loadSettings() {
-			state.baseUrl = (localStorage.getItem(STORAGE_KEYS.baseUrl) || "").trim();
+			state.baseUrl = normalizeBaseUrl(localStorage.getItem(STORAGE_KEYS.baseUrl) || "");
 			state.key = (localStorage.getItem(STORAGE_KEYS.key) || "").trim();
 			// IMPORTANT: do NOT restore state.sessionId here. We can't read
 			// the right namespaced localStorage key until
@@ -2409,11 +2424,17 @@
 			}
 
 			const params = new URLSearchParams(rawHash);
-			const hashBaseUrl = (params.get("baseUrl") || "").trim().replace(/\/+$/, "");
+			const hashBaseUrl = normalizeBaseUrl(params.get("baseUrl") || "");
 			const hashKey = (params.get("key") || "").trim();
 
-			if (!hashBaseUrl && !hashKey) {
+			if (!hashBaseUrl && !params.has("key")) {
 				return false;
+			}
+
+			// Remove the old key before storing a different endpoint.
+			if ((hashBaseUrl && hashBaseUrl !== state.baseUrl) || params.has("key")) {
+				state.key = "";
+				localStorage.removeItem(STORAGE_KEYS.key);
 			}
 
 			if (hashBaseUrl) {
@@ -2453,7 +2474,8 @@
 
 		function saveSettings() {
 			const previousBaseUrl = state.baseUrl;
-			const nextBaseUrl = baseUrlInputEl.value.trim().replace(/\/+$/, "");
+			const nextBaseUrl = normalizeBaseUrl(baseUrlInputEl.value);
+			clearKeyForChangedBaseUrl();
 			const nextKey = keyInputEl.value.trim();
 
 			if (!nextBaseUrl) {
@@ -2482,6 +2504,9 @@
 
 			state.baseUrl = nextBaseUrl;
 			state.key = nextKey;
+			if (previousBaseUrl !== nextBaseUrl) {
+				localStorage.removeItem(STORAGE_KEYS.key);
+			}
 			localStorage.setItem(STORAGE_KEYS.baseUrl, state.baseUrl);
 			localStorage.setItem(STORAGE_KEYS.key, state.key);
 
@@ -2573,7 +2598,7 @@
 		}
 
 		async function sendMessage(prompt, callbacks = {}) {
-			const authQuery = state.key ? `?code=${encodeURIComponent(state.key)}` : "";
+			const authQuery = buildAuthQuery();
 			const endpoint = `${state.baseUrl}${getApiBasePath()}/chatstream${authQuery}`;
 			const headers = {
 				"Content-Type": "application/json",
@@ -3034,6 +3059,8 @@
 				setStatus("Cleared recent sessions.");
 			});
 		}
+
+		baseUrlInputEl.addEventListener("input", clearKeyForChangedBaseUrl);
 
 		saveSettingsBtnEl.addEventListener("click", () => {
 			saveSettings();

@@ -461,8 +461,11 @@ agent's authored `input_schema`, `response_example`, or `response_schema`.
 
 Registered non-HTTP triggers and the built-in Debug UI use the existing
 registration, serialization, and shared-runner contracts; each trigger delivery
-gets one fresh native session. The Debug UI supports live chat, streaming, and
-explicit continuation with the Copilot native session ID, which is resumed and
+gets one fresh native session. The Debug UI clears the previous Function key
+when its base URL changes through Settings or a URL fragment. A fragment can
+supply a replacement key; an explicit empty key clears the saved key. Endpoint
+comparison includes the URL scheme, host, port, and path. The Debug UI supports
+live chat, streaming, and explicit continuation with the Copilot native session ID, which is resumed and
 never recreated on failure. The history route keeps returning a 501 JSON error
 (no native-file projection into MAF history), and the UI shows a notice that
 earlier transcript messages are not restored. Trigger and Debug UI behavior is
