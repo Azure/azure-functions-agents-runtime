@@ -887,6 +887,7 @@
 		// The session id prefilled into Settings the last time it opened,
 		// used on save to tell an untouched field from a real resume.
 		let settingsSessionIdPrefill = "";
+		let activeSettingsEndpoint = "";
 		let restoredGreetingContent = null;
 		// The most recent user message text, captured on submit so the
 		// server-assigned `session` SSE event can title a fresh id after
@@ -2352,6 +2353,7 @@
 		function showSettings(force = false) {
 			baseUrlInputEl.value = state.baseUrl || defaultBaseUrl;
 			keyInputEl.value = state.key || "";
+			activeSettingsEndpoint = endpointIdentity(baseUrlInputEl.value);
 			settingsSessionIdPrefill = state.sessionId || "";
 			if (sessionIdInputEl) sessionIdInputEl.value = settingsSessionIdPrefill;
 			clearSessionIdError();
@@ -2363,6 +2365,41 @@
 
 		function hideSettings() {
 			settingsBackdropEl.classList.remove("open");
+		}
+
+		function endpointIdentity(value) {
+			const trimmed = value.trim().replace(/\/+$/, "");
+			if (!/^https?:\/\//i.test(trimmed) || !URL.canParse(trimmed)) return trimmed;
+			return new URL(trimmed).href.replace(/\/+$/, "");
+		}
+
+		function migrateStorageNamespace(previousBaseUrl, nextBaseUrl) {
+			if (!previousBaseUrl || !nextBaseUrl || previousBaseUrl === nextBaseUrl) return;
+			const apiPath = getApiBasePath();
+			const oldNs = hashString(`${previousBaseUrl}|${apiPath}`);
+			const newNs = hashString(`${nextBaseUrl}|${apiPath}`);
+			if (oldNs === newNs) return;
+			for (const prefix of [
+				STORAGE_KEYS.sessionId,
+				STORAGE_KEYS.sessionIdSource,
+				STORAGE_KEYS.recentSessions
+			]) {
+				try {
+					const oldKey = `${prefix}.${oldNs}`;
+					const newKey = `${prefix}.${newNs}`;
+					const val = localStorage.getItem(oldKey);
+					if (val != null && localStorage.getItem(newKey) == null) {
+						localStorage.setItem(newKey, val);
+					}
+				} catch (_e) {}
+			}
+		}
+
+		function syncSettingsEndpointInput() {
+			const nextEndpoint = endpointIdentity(baseUrlInputEl.value);
+			if (nextEndpoint === activeSettingsEndpoint) return;
+			keyInputEl.value = "";
+			activeSettingsEndpoint = nextEndpoint;
 		}
 
 		function loadSettings() {
@@ -2412,11 +2449,23 @@
 			const hashBaseUrl = (params.get("baseUrl") || "").trim().replace(/\/+$/, "");
 			const hashKey = (params.get("key") || "").trim();
 
-			if (!hashBaseUrl && !hashKey) {
+			if (!hashBaseUrl && !params.has("key")) {
 				return false;
 			}
 
+			const endpointChanged =
+				Boolean(hashBaseUrl) &&
+				endpointIdentity(hashBaseUrl) !== endpointIdentity(state.baseUrl);
+
+			if (endpointChanged || params.has("key")) {
+				state.key = "";
+				localStorage.removeItem(STORAGE_KEYS.key);
+			}
+
 			if (hashBaseUrl) {
+				if (!endpointChanged) {
+					migrateStorageNamespace(state.baseUrl, hashBaseUrl);
+				}
 				state.baseUrl = hashBaseUrl;
 				localStorage.setItem(STORAGE_KEYS.baseUrl, state.baseUrl);
 			}
@@ -2454,6 +2503,7 @@
 		function saveSettings() {
 			const previousBaseUrl = state.baseUrl;
 			const nextBaseUrl = baseUrlInputEl.value.trim().replace(/\/+$/, "");
+			syncSettingsEndpointInput();
 			const nextKey = keyInputEl.value.trim();
 
 			if (!nextBaseUrl) {
@@ -2480,6 +2530,12 @@
 			}
 			clearSessionIdError();
 
+			const endpointChanged =
+				Boolean(previousBaseUrl) &&
+				endpointIdentity(previousBaseUrl) !== endpointIdentity(nextBaseUrl);
+			if (!endpointChanged) {
+				migrateStorageNamespace(previousBaseUrl, nextBaseUrl);
+			}
 			state.baseUrl = nextBaseUrl;
 			state.key = nextKey;
 			localStorage.setItem(STORAGE_KEYS.baseUrl, state.baseUrl);
@@ -2491,8 +2547,7 @@
 			// silently authenticated against the new app at worst. The
 			// epoch bump invalidates any in-flight probe/poll responses
 			// that haven't resolved yet so they can't mutate new-app state.
-			const baseUrlChanged = previousBaseUrl && previousBaseUrl !== state.baseUrl;
-			if (baseUrlChanged) {
+			if (endpointChanged) {
 				invalidateHistoryReplay();
 				resetWorkflowStateForSessionChange();
 				state.sessionId = null;
@@ -2573,7 +2628,7 @@
 		}
 
 		async function sendMessage(prompt, callbacks = {}) {
-			const authQuery = state.key ? `?code=${encodeURIComponent(state.key)}` : "";
+			const authQuery = buildAuthQuery();
 			const endpoint = `${state.baseUrl}${getApiBasePath()}/chatstream${authQuery}`;
 			const headers = {
 				"Content-Type": "application/json",
@@ -3034,6 +3089,8 @@
 				setStatus("Cleared recent sessions.");
 			});
 		}
+
+		baseUrlInputEl.addEventListener("input", syncSettingsEndpointInput);
 
 		saveSettingsBtnEl.addEventListener("click", () => {
 			saveSettings();
